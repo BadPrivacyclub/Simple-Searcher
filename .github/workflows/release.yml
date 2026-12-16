@@ -1,7 +1,7 @@
 name: Release
 
-# A pushed tag vX.Y.Z builds the exe and publishes it as a GitHub release with the
-# notes of that version from CHANGELOG.md.
+# A pushed tag vX.Y.Z builds the installer and the portable archive and publishes
+# them as a GitHub release with the notes of that version from CHANGELOG.md.
 on:
   push:
     tags: ["v*"]
@@ -34,17 +34,26 @@ jobs:
 
       - run: ./.github/scripts/rust-annotate.ps1 cargo build --release --locked -p simple-search --message-format=short
 
+      - run: ./.github/scripts/install-inno.ps1
+
       - name: Package
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.version }}'
+          & $env:ISCC /Q "/DAppVersion=$version" installer/SimpleSearch.iss
+          if ($LASTEXITCODE -ne 0) { throw "The installer build failed" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item "target/installer/SimpleSearch-$version-setup.exe" dist/
           $name = "SimpleSearch-$version-windows-x64"
           New-Item -ItemType Directory "dist/$name" | Out-Null
           Copy-Item target/release/simple-search.exe "dist/$name/SimpleSearch.exe"
           Copy-Item LICENSE, README.md "dist/$name/"
           Compress-Archive "dist/$name/*" "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Set-Content "dist/$name.zip.sha256" -Encoding ascii
+          Remove-Item -Recurse "dist/$name"
+          foreach ($file in Get-ChildItem dist -File) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+          }
 
       - name: Release notes from the changelog
         shell: pwsh

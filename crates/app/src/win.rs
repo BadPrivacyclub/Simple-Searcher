@@ -1,17 +1,22 @@
-//! Windows integration: acrylic backdrop, placement and focus of the overlay, global hotkey.
+//! Windows integration: acrylic backdrop, placement and focus of the overlay, global
+//! hotkey, single instance.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::BOOL;
-use windows::Win32::Foundation::HWND;
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateEventW, GetCurrentThreadId, SetEvent, WaitForSingleObject, INFINITE,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,8 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
-    SetForegroundWindow, EVENT_SYSTEM_FOREGROUND, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    WINEVENT_OUTOFCONTEXT, WM_HOTKEY,
+    MessageBoxW, SetForegroundWindow, EVENT_SYSTEM_FOREGROUND, MB_ICONWARNING, MB_OK, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, WINEVENT_OUTOFCONTEXT, WM_HOTKEY,
 };
 
 fn hwnd(window: &slint::Window) -> Option<HWND> {
@@ -123,6 +128,58 @@ fn wait_modifiers_released() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The first running copy of the app. A second start sets the named event and exits,
+/// the first copy shows its search in response.
+pub struct Instance(usize);
+
+const SHOW_EVENT: PCWSTR = w!("Local\\SimpleSearch.Show");
+
+/// None when another copy runs already: it has been asked to show its search. When the
+/// event cannot be created at all, the app runs without the single instance check.
+pub fn single_instance() -> Option<Instance> {
+    unsafe {
+        let Ok(event) = CreateEventW(None, false, false, SHOW_EVENT) else {
+            return Some(Instance(0));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+            return None;
+        }
+        // HANDLE is not Send, the raw value crosses to the waiting thread.
+        Some(Instance(event.0 as usize))
+    }
+}
+
+impl Instance {
+    /// Calls `on_show` every time another start of the app asks for the search.
+    /// The event stays open for the life of the process.
+    pub fn on_show(self, on_show: impl Fn() + Send + 'static) {
+        if self.0 == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            let event = HANDLE(self.0 as *mut c_void);
+            while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                on_show();
+            }
+        });
+    }
+}
+
+/// Shows a warning box. The release build has no console to print to.
+pub fn warn(text: &str) {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("Simple Search"),
+            MB_OK | MB_ICONWARNING,
+        );
     }
 }
 

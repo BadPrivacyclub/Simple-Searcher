@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0] - 2026-12-16
+
+- Installer in Russian and English. It installs for the current user without
+  administrator rights or for all users, adds a Start menu shortcut, and offers to
+  start Simple Search at sign-in (checked by default) and a desktop shortcut. An
+  upgrade stops the running copy first. The uninstaller removes the app, its
+  autostart entry and its search history.
+- No console window: the app runs as a background program with the tray icon.
+- A second start opens the search of the running copy instead of starting another.
+- When another program owns Ctrl+Alt+Space, a message says so and points to the
+  tray icon.
+
 ## [1.0.0] - 2026-12-16
 
 First release.

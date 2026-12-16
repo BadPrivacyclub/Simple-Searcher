@@ -1,4 +1,8 @@
-//! Simple Search prototype: tray icon, Ctrl+Alt+Space overlay with apps and files.
+//! Simple Search: tray icon, Ctrl+Alt+Space overlay with apps and files.
+
+// Release builds are GUI programs without a console window. Debug builds keep the
+// console for diagnostics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod filters;
 mod icons;
@@ -250,6 +254,12 @@ fn request_icons(icons: &Sender<icons::Request>, targets: &[Target]) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A second start, for example from the Start menu while autostart already runs the
+    // app, opens the search of the running copy instead.
+    let Some(instance) = win::single_instance() else {
+        return Ok(());
+    };
+
     // The OpenGL renderer draws nothing into a transparent frameless window on Windows,
     // the software renderer does. SLINT_BACKEND set by the user still wins.
     if std::env::var_os("SLINT_BACKEND").is_none() {
@@ -370,6 +380,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = slint::quit_event_loop();
     });
 
+    let on_start = ui.as_weak();
+    instance.on_show(move || {
+        let _ = on_start.upgrade_in_event_loop(|ui| {
+            if ui.window().is_visible() {
+                win::bring_to_front(ui.window());
+            } else {
+                show_overlay(&ui);
+            }
+        });
+    });
+
     let on_hotkey = ui.as_weak();
     let on_foreground = ui.as_weak();
     match win::listen(
@@ -386,7 +407,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ) {
         Ok(()) => println!("Simple Search: Ctrl+Alt+Space opens the search"),
-        Err(e) => eprintln!("Simple Search: hotkey unavailable ({e}), use the tray icon"),
+        Err(e) => win::warn(&format!(
+            "Сочетание Ctrl+Alt+Space уже занято другой программой ({e}).\n\
+             Поиск открывается щелчком по значку Simple Search в трее."
+        )),
     }
 
     tray.show()?;

@@ -1,6 +1,7 @@
 //! Renders `crates/app/ui/icon.svg` into `crates/app/res/app.ico` with every size the
 //! Windows shell asks for. Sizes up to `SMALL` come from `icon-small.svg`, a simpler
 //! drawing with thicker lines that stays readable in the tray and the title bar.
+//! The installer wizard images come from `installer/wizard.svg` and the icon.
 //! With `--preview <file.png>` it also writes a sheet of all sizes on a dark and a
 //! light background.
 
@@ -29,14 +30,41 @@ impl Drawings {
 }
 
 fn render(tree: &Tree, size: u32) -> Pixmap {
-    let mut pixmap = Pixmap::new(size, size).expect("icon size is not zero");
-    let scale = size as f32 / tree.size().width();
+    render_width(tree, size)
+}
+
+/// Renders the drawing scaled to `width`, keeping its aspect ratio.
+fn render_width(tree: &Tree, width: u32) -> Pixmap {
+    let scale = width as f32 / tree.size().width();
+    let height = (tree.size().height() * scale).round() as u32;
+    let mut pixmap = Pixmap::new(width, height).expect("image size is not zero");
     resvg::render(
         tree,
         Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     pixmap
+}
+
+/// Display scales the installer wizard images are written for, in percent.
+const WIZARD_SCALES: [u32; 4] = [100, 125, 150, 200];
+
+/// Writes `installer/wizard-<scale>.png` for the side panel of the first and last
+/// pages and `installer/wizard-small-<scale>.png` for the page headers. Inno Setup
+/// picks the file that fits the display scale.
+fn write_wizard_images(
+    drawings: &Drawings,
+    panel: &Tree,
+    dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for scale in WIZARD_SCALES {
+        let width = 164 * scale / 100;
+        render_width(panel, width).save_png(dir.join(format!("wizard-{scale}.png")))?;
+        let size = 58 * scale / 100;
+        render(drawings.for_size(size), size)
+            .save_png(dir.join(format!("wizard-small-{scale}.png")))?;
+    }
+    Ok(())
 }
 
 /// Straight alpha RGBA, the layout ICO entries are stored in.
@@ -96,23 +124,30 @@ fn write_preview(drawings: &Drawings, path: &Path) -> Result<(), Box<dyn std::er
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../app");
-    let load = |name: &str| -> Result<Tree, Box<dyn std::error::Error>> {
-        let svg = std::fs::read(app.join("ui").join(name))?;
-        Ok(Tree::from_data(
-            &svg,
-            &Options::default(),
-            &Resolvers::default(),
-        )?)
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let app = root.join("crates/app");
+    let installer = root.join("installer");
+    // Images inside a drawing, such as the icon in the wizard panel, are resolved
+    // relative to the drawing's folder.
+    let load = |path: PathBuf| -> Result<Tree, Box<dyn std::error::Error>> {
+        let svg = std::fs::read(&path)?;
+        let options = Options {
+            resources_dir: path.parent().map(Path::to_path_buf),
+            ..Options::default()
+        };
+        Ok(Tree::from_data(&svg, &options, &Resolvers::default())?)
     };
     let drawings = Drawings {
-        full: load("icon.svg")?,
-        small: load("icon-small.svg")?,
+        full: load(app.join("ui/icon.svg"))?,
+        small: load(app.join("ui/icon-small.svg"))?,
     };
 
     let ico = app.join("res/app.ico");
     write_ico(&drawings, &ico)?;
     println!("wrote {}", ico.display());
+
+    write_wizard_images(&drawings, &load(installer.join("wizard.svg"))?, &installer)?;
+    println!("wrote the wizard images in {}", installer.display());
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

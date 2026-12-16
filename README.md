@@ -17,10 +17,18 @@ engine. Windows 10 and 11, x64.
 
 ## Install
 
-Download `SimpleSearch-<version>-windows-x64.zip` from
-[Releases](https://github.com/BadPrivacyclub/Simple-Searcher/releases), unpack it
-anywhere and run `SimpleSearch.exe`. It needs no installer and no runtime. The
-SHA-256 checksum of every archive is published next to it.
+Download `SimpleSearch-<version>-setup.exe` from
+[Releases](https://github.com/BadPrivacyclub/Simple-Searcher/releases) and run it.
+It installs for the current user without administrator rights, or for all users if
+you choose so, and offers to start Simple Search when you sign in to Windows. Simple
+Search runs in the background with an icon in the tray.
+
+For a portable copy, unpack `SimpleSearch-<version>-windows-x64.zip` anywhere and
+run `SimpleSearch.exe`; it needs no runtime. The SHA-256 checksum of every file is
+published next to it.
+
+The installer is not code signed yet, so Windows SmartScreen may warn on the first
+run: choose "More info", then "Run anyway".
 
 On start the app indexes your profile folder, which takes one to two minutes. The
 tray icon is there right away, and app search works before the index is ready.
@@ -58,9 +66,16 @@ files first. A word with an unknown key, such as `c:\temp`, is searched as text.
 cargo build --release -p simple-search
 ```
 
-The exe lands in `target\release\simple-search.exe`. The icon is drawn in
-`crates/app/ui/icon.svg` and `icon-small.svg`; after changing them, run
-`cargo run -p icon-gen` to regenerate `crates/app/res/app.ico`.
+The exe lands in `target\release\simple-search.exe`. The installer is built from it
+with [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7:
+
+```powershell
+ISCC /DAppVersion=1.1.0 installer\SimpleSearch.iss
+```
+
+The icon is drawn in `crates/app/ui/icon.svg` and `icon-small.svg`, the installer
+panel in `installer/wizard.svg`. After changing them, run `cargo run -p icon-gen` to
+regenerate `crates/app/res/app.ico` and the installer images.
 
 ## License
 

@@ -47,9 +47,44 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: ./.github/scripts/rust-annotate.ps1 cargo test --workspace --locked --message-format=short
-      # The icon generator runs end to end: it has to read both drawings and write the .ico.
+      # The icon generator runs end to end, and the committed images have to match
+      # their drawings.
       - run: cargo run --locked -p icon-gen -- --preview icon-preview.png
-      - run: git diff --exit-code -- crates/app/res/app.ico
+      - run: git diff --exit-code -- crates/app/res/app.ico installer/*.png
+
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: ./.github/scripts/rust-annotate.ps1 cargo build --release --locked -p simple-search --message-format=short
+      - run: ./.github/scripts/install-inno.ps1
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC /Q /DAppVersion=0.0.0 installer/SimpleSearch.iss
+          if ($LASTEXITCODE -ne 0) { throw "The installer build failed" }
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\Simple Search"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $setup = Start-Process target/installer/SimpleSearch-0.0.0-setup.exe -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', '/TASKS=autostart'
+          if ($setup.ExitCode -ne 0) { throw "Setup failed with exit code $($setup.ExitCode)" }
+          if (-not (Test-Path "$dir\SimpleSearch.exe")) { throw 'SimpleSearch.exe is not installed' }
+          $value = (Get-ItemProperty $run).'Simple Search'
+          if ($value -ne "`"$dir\SimpleSearch.exe`"") { throw "Unexpected autostart value: $value" }
+          $uninstall = Start-Process "$dir\unins000.exe" -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)" }
+          # The uninstaller removes its own files from a copy that exits a moment later.
+          for ($i = 0; $i -lt 30 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          if (Test-Path $dir) { throw 'The installation folder is left after uninstall' }
+          if ((Get-ItemProperty $run).'Simple Search') { throw 'The autostart value is left after uninstall' }
 
   audit:
     runs-on: ubuntu-latest
