@@ -1,0 +1,11 @@
+[package]
+name = "icon-gen"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+description = "Renders the app icon from its SVG source into the Windows .ico file."
+
+[dependencies]
+resvg = { version = "0.51", default-features = false }
+ico = "0.6"

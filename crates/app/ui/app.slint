@@ -153,6 +153,7 @@ export component Overlay inherits Window {
     }
 
     title: "Simple Search";
+    icon: @image-url("icon.svg");
     no-frame: true;
     always-on-top: true;
     background: transparent;
@@ -281,7 +282,8 @@ export component Overlay inherits Window {
 export component Tray inherits SystemTrayIcon {
     callback open-search();
     callback quit();
-    icon: @image-url("icon.svg");
+    // The tray draws the icon at 16 to 24 pixels, where the simpler drawing reads better.
+    icon: @image-url("icon-small.svg");
     tooltip: "Simple Search";
     clicked => {
         root.open-search();
