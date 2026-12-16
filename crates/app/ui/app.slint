@@ -2,6 +2,7 @@ export struct ResultItem {
     title: string,
     subtitle: string,
     kind: string,
+    icon: image,
 }
 
 component Magnifier inherits Path {
@@ -53,14 +54,18 @@ component ResultRow inherits Rectangle {
         spacing: 12px;
         VerticalLayout {
             alignment: center;
-            Badge {
-                text: root.item.kind;
+            Image {
+                source: root.item.icon;
+                width: 28px;
+                height: 28px;
+                image-fit: contain;
             }
         }
 
         VerticalLayout {
             alignment: center;
             spacing: 2px;
+            horizontal-stretch: 1;
             Text {
                 text: root.item.title;
                 color: #f3f5f9;
@@ -73,6 +78,13 @@ component ResultRow inherits Rectangle {
                 color: #97a0b1;
                 font-size: 12px;
                 overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Badge {
+                text: root.item.kind;
             }
         }
     }

@@ -1,13 +1,18 @@
 //! Simple Search prototype: tray icon, Ctrl+Alt+Space overlay with apps and files.
 
+mod icons;
 mod win;
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use simplesearcher::{build_index, installed_apps, search_apps, App, Index, Query, Source};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use simplesearcher::{
+    build_index, installed_apps, search_apps, App, History, Index, Query, Source,
+};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 slint::include_modules!();
 
@@ -16,29 +21,46 @@ const MAX_RESULTS: usize = 8;
 
 /// What a result row opens.
 #[derive(Clone)]
-enum Target {
-    App(String),
-    File(String),
+struct Target {
+    path: String,
+    is_file: bool,
+    is_dir: bool,
 }
 
 struct Catalog {
     apps: Vec<App>,
     files: Option<Index>,
+    history: History,
+    history_path: PathBuf,
+}
+
+thread_local! {
+    /// Rows on screen and their search generation. Icons for an older search are dropped.
+    static RESULTS: RefCell<Rc<VecModel<ResultItem>>> = RefCell::new(Rc::new(VecModel::default()));
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SimpleSearch")
 }
 
 fn open(target: &Target, reveal: bool) {
     let mut command = std::process::Command::new("explorer");
-    match (target, reveal) {
-        (Target::File(path), true) => command.arg(format!("/select,{path}")),
-        (Target::File(path), false) | (Target::App(path), _) => command.arg(path),
-    };
+    if reveal && target.is_file {
+        command.arg(format!("/select,{}", target.path));
+    } else {
+        command.arg(&target.path);
+    }
     let _ = command.spawn();
 }
 
 fn search(catalog: &Catalog, text: &str) -> (Vec<ResultItem>, Vec<Target>) {
     let mut items = Vec::new();
     let mut targets = Vec::new();
-    for (app, _) in search_apps(&catalog.apps, text, None, MAX_APPS) {
+    for (app, _) in search_apps(&catalog.apps, text, Some(&catalog.history), MAX_APPS) {
         items.push(ResultItem {
             title: app.name.clone().into(),
             subtitle: if app.folder.is_empty() {
@@ -47,13 +69,18 @@ fn search(catalog: &Catalog, text: &str) -> (Vec<ResultItem>, Vec<Target>) {
                 app.folder.clone().into()
             },
             kind: "прил.".into(),
+            icon: Image::default(),
         });
-        targets.push(Target::App(app.target.clone()));
+        targets.push(Target {
+            path: app.target.clone(),
+            is_file: false,
+            is_dir: false,
+        });
     }
     if let Some(index) = &catalog.files {
         let mut query = Query::new(text);
         query.limit = MAX_RESULTS - items.len();
-        for hit in index.search(&query) {
+        for hit in index.search_where(&query, Some(&catalog.history), |_| true) {
             let name = hit
                 .path
                 .rsplit('\\')
@@ -64,8 +91,13 @@ fn search(catalog: &Catalog, text: &str) -> (Vec<ResultItem>, Vec<Target>) {
                 title: name.into(),
                 subtitle: hit.path.clone().into(),
                 kind: if hit.is_dir { "папка" } else { "файл" }.into(),
+                icon: Image::default(),
             });
-            targets.push(Target::File(hit.path));
+            targets.push(Target {
+                path: hit.path,
+                is_file: true,
+                is_dir: hit.is_dir,
+            });
         }
     }
     (items, targets)
@@ -77,7 +109,8 @@ fn show_overlay(ui: &Overlay) {
         return;
     }
     ui.invoke_reset();
-    ui.set_results(ModelRc::new(VecModel::<ResultItem>::default()));
+    GENERATION.with(|g| g.set(g.get() + 1));
+    RESULTS.with(|r| r.borrow().set_vec(Vec::new()));
     let _ = ui.show();
     win::apply_glass(ui.window());
     win::place(ui.window());
@@ -85,20 +118,70 @@ fn show_overlay(ui: &Overlay) {
     ui.invoke_focus_input();
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+/// Puts the icons of a search into its rows. The whole model is replaced, because the
+/// software renderer does not repaint an image changed through `set_row_data`.
+fn apply_icons(generation: u64, icons: &[Option<Arc<icons::Icon>>]) {
+    if GENERATION.with(Cell::get) != generation {
+        return;
+    }
+    RESULTS.with(|results| {
+        let model = results.borrow();
+        let items: Vec<ResultItem> = model
+            .iter()
+            .zip(icons.iter().chain(std::iter::repeat(&None)))
+            .map(|(mut item, icon)| {
+                if let Some(icon) = icon {
+                    let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                        &icon.rgba,
+                        icon.width,
+                        icon.height,
+                    );
+                    item.icon = Image::from_rgba8_premultiplied(pixels);
+                }
+                item
+            })
+            .collect();
+        model.set_vec(items);
+    });
+}
+
+fn request_icons(icons: &Sender<icons::Request>, targets: &[Target]) {
+    let _ = icons.send(icons::Request {
+        generation: GENERATION.with(Cell::get),
+        items: targets
+            .iter()
+            .map(|target| (target.path.clone(), target.is_dir))
+            .collect(),
+    });
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The OpenGL renderer draws nothing into a transparent frameless window on Windows,
     // the software renderer does. SLINT_BACKEND set by the user still wins.
     if std::env::var_os("SLINT_BACKEND").is_none() {
-        std::env::set_var("SLINT_BACKEND", "winit-software");
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()?;
     }
+
+    let history_path = data_dir().join("history.bin");
     let catalog = Arc::new(Mutex::new(Catalog {
         apps: installed_apps(),
         files: None,
+        history: History::load(&history_path),
+        history_path,
     }));
 
     let ui = Overlay::new()?;
     let tray = Tray::new()?;
-    let targets: Rc<std::cell::RefCell<Vec<Target>>> = Rc::default();
+    let targets: Rc<RefCell<Vec<Target>>> = Rc::default();
+    ui.set_results(ModelRc::from(RESULTS.with(|r| r.borrow().clone())));
+
+    let weak = ui.as_weak();
+    let icon_requests = icons::spawn(move |generation, icons| {
+        let _ = weak.upgrade_in_event_loop(move |_| apply_icons(generation, &icons));
+    });
 
     {
         let catalog = catalog.clone();
@@ -121,22 +204,24 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let catalog = catalog.clone();
         let targets = targets.clone();
-        let weak = ui.as_weak();
         ui.on_query_changed(move |text| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
             let (items, found) = search(&catalog.lock().unwrap(), &text);
+            GENERATION.with(|g| g.set(g.get() + 1));
+            RESULTS.with(|r| r.borrow().set_vec(items));
+            request_icons(&icon_requests, &found);
             *targets.borrow_mut() = found;
-            ui.set_results(ModelRc::new(VecModel::from(items)));
         });
     }
     {
+        let catalog = catalog.clone();
         let targets = targets.clone();
         let weak = ui.as_weak();
         ui.on_activate(move |row, reveal| {
             if let Some(target) = targets.borrow().get(row as usize) {
                 open(target, reveal);
+                let mut catalog = catalog.lock().unwrap();
+                catalog.history.record_open(&target.path);
+                let _ = catalog.history.save(&catalog.history_path);
             }
             if let Some(ui) = weak.upgrade() {
                 let _ = ui.hide();
@@ -163,14 +248,26 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = slint::quit_event_loop();
     });
 
-    let weak = ui.as_weak();
-    match win::listen_hotkey(move || {
-        let _ = weak.upgrade_in_event_loop(|ui| show_overlay(&ui));
-    }) {
+    let on_hotkey = ui.as_weak();
+    let on_foreground = ui.as_weak();
+    match win::listen(
+        move || {
+            let _ = on_hotkey.upgrade_in_event_loop(|ui| show_overlay(&ui));
+        },
+        // Another window becoming active closes the overlay, like a menu.
+        move || {
+            let _ = on_foreground.upgrade_in_event_loop(|ui| {
+                if ui.window().is_visible() && !win::is_foreground(ui.window()) {
+                    let _ = ui.hide();
+                }
+            });
+        },
+    ) {
         Ok(()) => println!("Simple Search: Ctrl+Alt+Space opens the search"),
         Err(e) => eprintln!("Simple Search: hotkey unavailable ({e}), use the tray icon"),
     }
 
     tray.show()?;
-    slint::run_event_loop_until_quit()
+    slint::run_event_loop_until_quit()?;
+    Ok(())
 }

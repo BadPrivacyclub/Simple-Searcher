@@ -1,5 +1,6 @@
 //! Windows integration: acrylic backdrop, placement and focus of the overlay, global hotkey.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -10,12 +11,17 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE,
+    GetAsyncKeyState, RegisterHotKey, SetFocus, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY,
+    VK_CONTROL, VK_MENU, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, GetSystemMetrics, SetForegroundWindow, MSG, SM_CXSCREEN, SM_CYSCREEN, WM_HOTKEY,
+    BringWindowToTop, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+    SetForegroundWindow, EVENT_SYSTEM_FOREGROUND, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    WINEVENT_OUTOFCONTEXT, WM_HOTKEY,
 };
 
 fn hwnd(window: &slint::Window) -> Option<HWND> {
@@ -82,21 +88,92 @@ pub fn place(window: &slint::Window) {
     window.set_position(slint::PhysicalPosition::new(x, y));
 }
 
-/// Brings the window to the foreground. Allowed right after the hotkey press,
-/// which gives this process the right to activate its windows.
+/// Brings the window to the foreground with keyboard focus. Windows refuses to activate
+/// a window of a background process in some situations (for example when the desktop is
+/// in front), so the input of this thread is attached to the foreground thread for the
+/// time of the activation, which lifts the restriction.
 pub fn bring_to_front(window: &slint::Window) {
-    if let Some(hwnd) = hwnd(window) {
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let this_thread = GetCurrentThreadId();
+        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let attach = foreground_thread != 0 && foreground_thread != this_thread;
+        if attach {
+            let _ = AttachThreadInput(this_thread, foreground_thread, true);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attach {
+            let _ = AttachThreadInput(this_thread, foreground_thread, false);
         }
     }
 }
 
+/// Waits up to a second until Ctrl and Alt of the hotkey are released. Their key-up
+/// events would otherwise arrive while the input of the overlay thread is attached to
+/// another thread, and the overlay would keep treating both keys as held down.
+fn wait_modifiers_released() {
+    let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } < 0;
+    for _ in 0..100 {
+        if !held(VK_CONTROL) && !held(VK_MENU) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// True when the window is the active window of the desktop.
+pub fn is_foreground(window: &slint::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd)
+}
+
+thread_local! {
+    static ON_FOREGROUND: RefCell<Option<Box<dyn Fn()>>> = RefCell::new(None);
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    ON_FOREGROUND.with(|f| {
+        if let Some(f) = f.borrow().as_ref() {
+            f();
+        }
+    });
+}
+
 /// Registers Ctrl+Alt+Space on a dedicated thread and calls `on_press` for every press.
-/// Returns an error when another program already owns the combination.
-pub fn listen_hotkey(on_press: impl Fn() + Send + 'static) -> Result<(), String> {
+/// The same thread reports every change of the active window through `on_foreground`:
+/// winit does not deliver focus events for the overlay, so focus loss is taken from
+/// the system instead. Returns an error when another program already owns the hotkey.
+pub fn listen(
+    on_press: impl Fn() + Send + 'static,
+    on_foreground: impl Fn() + Send + 'static,
+) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        ON_FOREGROUND.with(|f| *f.borrow_mut() = Some(Box::new(on_foreground)));
+        // Out-of-context hooks are called on this thread from its message loop.
+        let _hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
         let registered = unsafe {
             RegisterHotKey(
                 None,
@@ -113,6 +190,7 @@ pub fn listen_hotkey(on_press: impl Fn() + Send + 'static) -> Result<(), String>
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
             if msg.message == WM_HOTKEY {
+                wait_modifiers_released();
                 on_press();
             }
         }
