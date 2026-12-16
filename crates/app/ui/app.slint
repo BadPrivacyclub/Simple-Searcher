@@ -1,0 +1,216 @@
+export struct ResultItem {
+    title: string,
+    subtitle: string,
+    kind: string,
+}
+
+component Magnifier inherits Path {
+    width: 20px;
+    height: 20px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: #c9d1e0;
+    stroke-width: 2px;
+    fill: transparent;
+    commands: "M10.5 3 A7.5 7.5 0 1 1 10.5 18 A7.5 7.5 0 1 1 10.5 3 Z M16 16 L21 21";
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    width: 60px;
+    height: 22px;
+    border-radius: 11px;
+    background: #ffffff14;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    Text {
+        text: root.text;
+        color: #c9d1e0;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ResultRow inherits Rectangle {
+    in property <ResultItem> item;
+    in property <bool> selected;
+    callback clicked;
+    height: 48px;
+    border-radius: 10px;
+    background: root.selected ? #ffffff26 : (touch.has-hover ? #ffffff12 : transparent);
+    animate background { duration: 90ms; }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Badge {
+                text: root.item.kind;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.item.title;
+                color: #f3f5f9;
+                font-size: 15px;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.item.subtitle;
+                color: #97a0b1;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component Overlay inherits Window {
+    in property <[ResultItem]> results;
+    in-out property <int> selected: 0;
+    in property <string> status;
+    callback query-changed(string);
+    callback activate(int, bool);
+    callback dismiss();
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    public function reset() {
+        input.text = "";
+        root.selected = 0;
+    }
+
+    title: "Simple Search";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: 680px;
+    height: 84px + (root.results.length > 0 ? root.results.length * 48px + 8px : 0px);
+
+    Rectangle {
+        border-radius: 18px;
+        background: @linear-gradient(160deg, #262c3ee0 0%, #151924eb 100%);
+        border-width: 1px;
+        border-color: #ffffff30;
+        clip: true;
+
+        FocusScope {
+            capture-key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.dismiss();
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.selected = Math.min(root.selected + 1, root.results.length - 1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.selected = Math.max(root.selected - 1, 0);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.activate(root.selected, event.modifiers.control);
+                    return accept;
+                }
+                reject
+            }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    height: 48px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Magnifier { }
+                    }
+
+                    Rectangle {
+                        input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            font-size: 20px;
+                            color: #f3f5f9;
+                            vertical-alignment: center;
+                            edited => {
+                                root.selected = 0;
+                                root.query-changed(self.text);
+                            }
+                        }
+
+                        Text {
+                            visible: input.text == "";
+                            width: 100%;
+                            height: 100%;
+                            text: "Поиск файлов и приложений";
+                            color: #7d8696;
+                            font-size: 20px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                for item[i] in root.results: ResultRow {
+                    item: item;
+                    selected: i == root.selected;
+                    clicked => {
+                        root.activate(i, false);
+                    }
+                }
+
+                Text {
+                    height: 20px;
+                    text: root.status;
+                    color: #7d8696;
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    callback open-search();
+    callback quit();
+    icon: @image-url("icon.svg");
+    tooltip: "Simple Search";
+    clicked => {
+        root.open-search();
+    }
+    Menu {
+        MenuItem {
+            title: "Открыть поиск";
+            activated => {
+                root.open-search();
+            }
+        }
+
+        MenuItem {
+            title: "Выход";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}
