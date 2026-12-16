@@ -1,5 +1,6 @@
 //! Simple Search prototype: tray icon, Ctrl+Alt+Space overlay with apps and files.
 
+mod filters;
 mod icons;
 mod win;
 
@@ -9,8 +10,10 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+use filters::Filters;
 use simplesearcher::{
-    build_index, installed_apps, search_apps, App, History, Index, Query, Source,
+    build_index, installed_apps, search_apps, AccessChecker, App, History, Hit, Index, Query,
+    Source,
 };
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -32,6 +35,9 @@ struct Catalog {
     files: Option<Index>,
     history: History,
     history_path: PathBuf,
+    /// Hides results the user may not see. None when the token cannot be opened,
+    /// then nothing is hidden.
+    access: Option<AccessChecker>,
 }
 
 thread_local! {
@@ -47,6 +53,12 @@ fn data_dir() -> PathBuf {
         .join("SimpleSearch")
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 fn open(target: &Target, reveal: bool) {
     let mut command = std::process::Command::new("explorer");
     if reveal && target.is_file {
@@ -57,10 +69,58 @@ fn open(target: &Target, reveal: bool) {
     let _ = command.spawn();
 }
 
-fn search(catalog: &Catalog, text: &str) -> (Vec<ResultItem>, Vec<Target>) {
+/// Whether the user running the app may see `path`. Shell namespace targets such as
+/// `shell:AppsFolder\...` are not file system paths and are always visible.
+fn visible(catalog: &Catalog, path: &str) -> bool {
+    match &catalog.access {
+        Some(access) if !path.starts_with("shell:") => access.can_see(path),
+        _ => true,
+    }
+}
+
+fn file_hits(catalog: &Catalog, filters: &Filters, limit: usize) -> Vec<Hit> {
+    let Some(index) = &catalog.files else {
+        return Vec::new();
+    };
+    let keep = |hit: &Hit| filters.keeps(hit) && visible(catalog, &hit.path);
+    let mut hits: Vec<Hit> = filters
+        .queries()
+        .iter()
+        .flat_map(|text| {
+            let mut query = Query::new(text);
+            query.limit = limit;
+            index.search_where(&query, Some(&catalog.history), keep)
+        })
+        .collect();
+    // Several extensions without words run one query each, merged by relevance.
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.dedup_by(|a, b| a.path == b.path);
+    hits.truncate(limit);
+    hits
+}
+
+fn search(catalog: &Catalog, filters: &Filters) -> (Vec<ResultItem>, Vec<Target>) {
     let mut items = Vec::new();
     let mut targets = Vec::new();
-    for (app, _) in search_apps(&catalog.apps, text, Some(&catalog.history), MAX_APPS) {
+    let app_limit = if filters.wants_files() {
+        MAX_APPS
+    } else {
+        MAX_RESULTS
+    };
+    let apps = if filters.wants_apps() {
+        search_apps(
+            &catalog.apps,
+            &filters.text,
+            Some(&catalog.history),
+            app_limit,
+        )
+    } else {
+        Vec::new()
+    };
+    for (app, _) in apps
+        .into_iter()
+        .filter(|(app, _)| visible(catalog, &app.target))
+    {
         items.push(ResultItem {
             title: app.name.clone().into(),
             subtitle: if app.folder.is_empty() {
@@ -77,10 +137,8 @@ fn search(catalog: &Catalog, text: &str) -> (Vec<ResultItem>, Vec<Target>) {
             is_dir: false,
         });
     }
-    if let Some(index) = &catalog.files {
-        let mut query = Query::new(text);
-        query.limit = MAX_RESULTS - items.len();
-        for hit in index.search_where(&query, Some(&catalog.history), |_| true) {
+    if filters.wants_files() {
+        for hit in file_hits(catalog, filters, MAX_RESULTS - items.len()) {
             let name = hit
                 .path
                 .rsplit('\\')
@@ -171,6 +229,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         files: None,
         history: History::load(&history_path),
         history_path,
+        access: AccessChecker::current_user()
+            .inspect_err(|e| eprintln!("Simple Search: access checks unavailable ({e})"))
+            .ok(),
     }));
 
     let ui = Overlay::new()?;
@@ -204,8 +265,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let catalog = catalog.clone();
         let targets = targets.clone();
+        let weak = ui.as_weak();
         ui.on_query_changed(move |text| {
-            let (items, found) = search(&catalog.lock().unwrap(), &text);
+            let filters = filters::parse(&text, unix_now());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hint(if filters.is_active() {
+                    filters.describe().into()
+                } else {
+                    Default::default()
+                });
+            }
+            let (items, found) = search(&catalog.lock().unwrap(), &filters);
             GENERATION.with(|g| g.set(g.get() + 1));
             RESULTS.with(|r| r.borrow().set_vec(items));
             request_icons(&icon_requests, &found);
