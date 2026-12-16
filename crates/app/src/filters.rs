@@ -17,8 +17,10 @@ pub enum Kind {
 pub struct Filters {
     /// Words left after the filters are taken out.
     pub text: String,
-    /// Lowercase extensions without the dot.
+    /// Lowercase extensions without the dot, typed ones and those of the groups.
     pub exts: Vec<String>,
+    /// Display names of the file type groups, such as "документы".
+    pub groups: Vec<&'static str>,
     pub kind: Option<Kind>,
     /// Lowercase fragments the path has to contain.
     pub within: Vec<String>,
@@ -28,26 +30,113 @@ pub struct Filters {
     pub since: Option<i64>,
 }
 
-/// Splits on spaces, keeping quoted parts together: `in:"my files"` is one word.
-fn words(input: &str) -> Vec<String> {
+/// File type groups of `type:`: accepted values, display name, extensions.
+type Group = (
+    &'static [&'static str],
+    &'static str,
+    &'static [&'static str],
+);
+
+const GROUPS: [Group; 5] = [
+    (
+        &["doc", "docs", "документ", "документы"],
+        "документы",
+        &[
+            "doc", "docx", "pdf", "txt", "md", "rtf", "odt", "ods", "odp", "xls", "xlsx", "ppt",
+            "pptx", "csv",
+        ],
+    ),
+    (
+        &["image", "images", "картинка", "картинки", "фото"],
+        "картинки",
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "tif", "tiff", "ico",
+        ],
+    ),
+    (
+        &["video", "videos", "видео"],
+        "видео",
+        &["mp4", "mkv", "avi", "mov", "webm", "wmv", "m4v"],
+    ),
+    (
+        &["audio", "music", "аудио", "музыка"],
+        "музыка",
+        &["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus"],
+    ),
+    (
+        &["archive", "archives", "архив", "архивы"],
+        "архивы",
+        &["zip", "rar", "7z", "tar", "gz", "bz2", "xz"],
+    ),
+];
+
+fn parse_group(value: &str) -> Option<&'static Group> {
+    GROUPS.iter().find(|(names, _, _)| names.contains(&value))
+}
+
+/// A filter button of the overlay. Pressing it adds `token` to the query line or
+/// takes it out again.
+pub struct Chip {
+    pub label: &'static str,
+    pub token: &'static str,
+}
+
+pub const CHIPS: [Chip; 6] = [
+    Chip {
+        label: "Приложения",
+        token: "тип:прил",
+    },
+    Chip {
+        label: "Папки",
+        token: "тип:папка",
+    },
+    Chip {
+        label: "Документы",
+        token: "тип:документы",
+    },
+    Chip {
+        label: "Картинки",
+        token: "тип:картинки",
+    },
+    Chip {
+        label: "Видео",
+        token: "тип:видео",
+    },
+    Chip {
+        label: "За неделю",
+        token: "дата:неделя",
+    },
+];
+
+/// Splits on spaces, keeping quoted parts together with their quotes:
+/// `in:"my files"` is one word.
+fn raw_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     for c in input.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c.is_whitespace() && !quoted {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
             }
-            c => current.push(c),
+        } else {
+            current.push(c);
         }
     }
     if !current.is_empty() {
         words.push(current);
     }
     words
+}
+
+fn words(input: &str) -> Vec<String> {
+    raw_words(input)
+        .into_iter()
+        .map(|w| w.replace('"', ""))
+        .collect()
 }
 
 fn parse_kind(value: &str) -> Option<Kind> {
@@ -59,6 +148,55 @@ fn parse_kind(value: &str) -> Option<Kind> {
         }
         _ => None,
     }
+}
+
+/// Key of a filter word without its alias, with the value it stands for, so that
+/// `type:folder` and `тип:папка` compare equal. None for plain words.
+fn canonical(word: &str) -> Option<(&'static str, String)> {
+    let lower = word.to_lowercase().replace('"', "");
+    let (key, value) = lower.split_once(':')?;
+    match key {
+        "type" | "тип" => parse_kind(value)
+            .map(|k| format!("{k:?}"))
+            .or_else(|| parse_group(value).map(|g| g.1.to_string()))
+            .map(|v| ("type", v)),
+        "date" | "дата" => parse_age(value).map(|age| ("date", age.to_string())),
+        _ => None,
+    }
+}
+
+/// Whether the filter of `chip` is in the query line.
+pub fn chip_active(input: &str, chip: &Chip) -> bool {
+    let target = canonical(chip.token);
+    raw_words(input).iter().any(|w| canonical(w) == target)
+}
+
+/// Query line after pressing `chip`: an active filter is taken out, otherwise it
+/// replaces the filter of the same key, so one type and one date stay at most.
+/// The line ends with a space for the next word.
+pub fn toggle_chip(input: &str, chip: &Chip) -> String {
+    let target = canonical(chip.token);
+    let active = chip_active(input, chip);
+    let key = target.as_ref().map(|(key, _)| *key);
+    let mut kept: Vec<String> = raw_words(input)
+        .into_iter()
+        .filter(|w| {
+            let own = canonical(w);
+            if active {
+                own != target
+            } else {
+                own.map(|(k, _)| k) != key
+            }
+        })
+        .collect();
+    if !active {
+        kept.push(chip.token.to_string());
+    }
+    let mut line = kept.join(" ");
+    if !line.is_empty() {
+        line.push(' ');
+    }
+    line
 }
 
 /// Size like `10mb`, `1.5гб` or `300` (bytes).
@@ -129,7 +267,18 @@ pub fn parse(input: &str, now: i64) -> Filters {
                 filters.exts.extend(exts);
                 found
             }
-            "type" | "тип" => parse_kind(value).map(|k| filters.kind = Some(k)).is_some(),
+            "type" | "тип" => {
+                if let Some(kind) = parse_kind(value) {
+                    filters.kind = Some(kind);
+                    true
+                } else if let Some((_, name, exts)) = parse_group(value) {
+                    filters.groups.push(name);
+                    filters.exts.extend(exts.iter().map(|e| e.to_string()));
+                    true
+                } else {
+                    false
+                }
+            }
             "in" | "в" => {
                 let found = !value.is_empty();
                 if found {
@@ -185,13 +334,24 @@ impl Filters {
         self.kind != Some(Kind::App)
     }
 
+    /// Without words the filters alone pick the files, and the newest come first.
+    pub fn newest_first(&self) -> bool {
+        self.text.is_empty()
+    }
+
     /// Texts to run against the index. Without words, every extension is searched
-    /// as `.ext`, the name has to contain it anyway.
+    /// as `.ext`, the name has to contain it anyway. Other filters without words run
+    /// an empty query, which matches every file in the newest-first order.
     pub fn queries(&self) -> Vec<String> {
         if !self.text.is_empty() {
-            return vec![self.text.clone()];
+            vec![self.text.clone()]
+        } else if !self.exts.is_empty() {
+            self.exts.iter().map(|ext| format!(".{ext}")).collect()
+        } else if self.is_active() {
+            vec![String::new()]
+        } else {
+            Vec::new()
         }
-        self.exts.iter().map(|ext| format!(".{ext}")).collect()
     }
 
     pub fn keeps(&self, hit: &Hit) -> bool {
@@ -215,7 +375,10 @@ impl Filters {
             return false;
         }
         let size_filtered = self.min_size.is_some() || self.max_size.is_some();
-        if size_filtered && hit.is_dir {
+        // A folder changes its date with every file inside, so the newest-first list
+        // shows folders only when asked for them.
+        let newest_dir = self.newest_first() && self.kind != Some(Kind::Folder);
+        if (size_filtered || newest_dir) && hit.is_dir {
             return false;
         }
         if self.min_size.is_some_and(|min| hit.size < min)
@@ -235,8 +398,21 @@ impl Filters {
             Some(Kind::App) => parts.push("только приложения".to_string()),
             None => {}
         }
-        if !self.exts.is_empty() {
-            parts.push(format!("тип .{}", self.exts.join(", .")));
+        parts.extend(self.groups.iter().map(|g| g.to_string()));
+        let typed: Vec<&str> = self
+            .exts
+            .iter()
+            .map(String::as_str)
+            .filter(|ext| {
+                !self.groups.iter().any(|name| {
+                    GROUPS
+                        .iter()
+                        .any(|(_, g, exts)| g == name && exts.contains(ext))
+                })
+            })
+            .collect();
+        if !typed.is_empty() {
+            parts.push(format!("тип .{}", typed.join(", .")));
         }
         for within in &self.within {
             parts.push(format!("в пути \"{within}\""));
@@ -363,6 +539,8 @@ mod tests {
     fn kind_filters() {
         let folders = parse("type:folder", NOW);
         assert!(folders.keeps(&hit(r"C:\Docs", true, 0, 0)));
+        assert!(!parse("in:docs", NOW).keeps(&hit(r"C:\Docs", true, 0, 0)));
+        assert!(parse("docs", NOW).keeps(&hit(r"C:\Docs", true, 0, 0)));
         assert!(!folders.keeps(&hit(r"C:\Docs\a.txt", false, 0, 0)));
         assert!(!folders.wants_apps());
         let apps = parse("type:app note", NOW);
@@ -370,10 +548,52 @@ mod tests {
     }
 
     #[test]
-    fn queries_without_words_use_extensions() {
+    fn queries_without_words() {
         assert_eq!(parse("ext:txt,md", NOW).queries(), [".txt", ".md"]);
         assert_eq!(parse("todo ext:txt", NOW).queries(), ["todo"]);
-        assert!(parse("in:docs", NOW).queries().is_empty());
+        assert_eq!(parse("in:docs", NOW).queries(), [""]);
+        assert!(parse("in:docs", NOW).newest_first());
+        assert!(parse("  ", NOW).queries().is_empty());
+    }
+
+    #[test]
+    fn type_groups() {
+        let f = parse("plan тип:документы ext:log", NOW);
+        assert_eq!(f.groups, ["документы"]);
+        assert!(f.exts.iter().any(|e| e == "docx") && f.exts.iter().any(|e| e == "log"));
+        assert_eq!(f.describe(), "фильтр: документы, тип .log");
+        assert!(!f.wants_apps());
+        assert!(f.keeps(&hit(r"C:\a\plan.pdf", false, 1, 0)));
+        assert!(!f.keeps(&hit(r"C:\a\plan.exe", false, 1, 0)));
+        assert_eq!(parse("type:images", NOW).groups, ["картинки"]);
+    }
+
+    #[test]
+    fn chips_toggle_their_filter() {
+        let docs = &CHIPS[2];
+        let folders = &CHIPS[1];
+        let week = &CHIPS[5];
+        let line = toggle_chip("plan", docs);
+        assert_eq!(line, "plan тип:документы ");
+        assert!(chip_active(&line, docs));
+        assert!(!chip_active(&line, folders));
+        let line = toggle_chip(&line, folders);
+        assert_eq!(line, "plan тип:папка ", "one type at a time");
+        let line = toggle_chip(&line, week);
+        assert_eq!(line, "plan тип:папка дата:неделя ");
+        assert_eq!(toggle_chip(&line, folders), "plan дата:неделя ");
+        assert_eq!(toggle_chip("дата:неделя", week), "");
+    }
+
+    #[test]
+    fn chips_understand_typed_aliases() {
+        assert!(chip_active("type:folder", &CHIPS[1]));
+        assert!(chip_active("date:week", &CHIPS[5]));
+        assert!(!chip_active("date:month", &CHIPS[5]));
+        assert_eq!(
+            toggle_chip(r#"in:"my files" date:month"#, &CHIPS[5]),
+            r#"in:"my files" дата:неделя "#
+        );
     }
 
     #[test]

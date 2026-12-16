@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use filters::Filters;
 use simplesearcher::{
-    build_index, installed_apps, search_apps, AccessChecker, App, History, Hit, Index, Query,
-    Source,
+    build_index, installed_apps, search_apps, AccessChecker, App, History, Hit, Index, Order,
+    Query, Source,
 };
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
@@ -83,17 +83,25 @@ fn file_hits(catalog: &Catalog, filters: &Filters, limit: usize) -> Vec<Hit> {
         return Vec::new();
     };
     let keep = |hit: &Hit| filters.keeps(hit) && visible(catalog, &hit.path);
+    let newest = filters.newest_first();
     let mut hits: Vec<Hit> = filters
         .queries()
         .iter()
         .flat_map(|text| {
             let mut query = Query::new(text);
             query.limit = limit;
+            if newest {
+                query.order = Order::Newest;
+            }
             index.search_where(&query, Some(&catalog.history), keep)
         })
         .collect();
-    // Several extensions without words run one query each, merged by relevance.
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // Several extensions without words run one query each, merged in the same order.
+    if newest {
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.recency()));
+    } else {
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
     hits.dedup_by(|a, b| a.path == b.path);
     hits.truncate(limit);
     hits
@@ -107,19 +115,33 @@ fn search(catalog: &Catalog, filters: &Filters) -> (Vec<ResultItem>, Vec<Target>
     } else {
         MAX_RESULTS
     };
-    let apps = if filters.wants_apps() {
+    let apps: Vec<&App> = if !filters.wants_apps() {
+        Vec::new()
+    } else if filters.text.is_empty() {
+        // `type:app` alone lists the programs, the most launched first.
+        let mut apps: Vec<&App> = catalog.apps.iter().collect();
+        apps.sort_by(|a, b| {
+            let frecency = |app: &App| catalog.history.frecency(&app.target);
+            frecency(b)
+                .total_cmp(&frecency(a))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        apps
+    } else {
         search_apps(
             &catalog.apps,
             &filters.text,
             Some(&catalog.history),
-            app_limit,
+            usize::MAX,
         )
-    } else {
-        Vec::new()
-    };
-    for (app, _) in apps
         .into_iter()
-        .filter(|(app, _)| visible(catalog, &app.target))
+        .map(|(app, _)| app)
+        .collect()
+    };
+    for app in apps
+        .into_iter()
+        .filter(|app| visible(catalog, &app.target))
+        .take(app_limit)
     {
         items.push(ResultItem {
             title: app.name.clone().into(),
@@ -161,12 +183,26 @@ fn search(catalog: &Catalog, filters: &Filters) -> (Vec<ResultItem>, Vec<Target>
     (items, targets)
 }
 
+/// Filter buttons with the state taken from the query line, so typed filters light
+/// up their buttons too.
+fn show_chips(ui: &Overlay, text: &str) {
+    let chips: Vec<ChipItem> = filters::CHIPS
+        .iter()
+        .map(|chip| ChipItem {
+            label: chip.label.into(),
+            active: filters::chip_active(text, chip),
+        })
+        .collect();
+    ui.set_chips(ModelRc::new(VecModel::from(chips)));
+}
+
 fn show_overlay(ui: &Overlay) {
     if ui.window().is_visible() {
         let _ = ui.hide();
         return;
     }
     ui.invoke_reset();
+    show_chips(ui, "");
     GENERATION.with(|g| g.set(g.get() + 1));
     RESULTS.with(|r| r.borrow().set_vec(Vec::new()));
     let _ = ui.show();
@@ -274,6 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     Default::default()
                 });
+                show_chips(&ui, &text);
             }
             let (items, found) = search(&catalog.lock().unwrap(), &filters);
             GENERATION.with(|g| g.set(g.get() + 1));
@@ -296,6 +333,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ui) = weak.upgrade() {
                 let _ = ui.hide();
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_chip_clicked(move |index| {
+            let (Some(ui), Some(chip)) = (weak.upgrade(), filters::CHIPS.get(index as usize))
+            else {
+                return;
+            };
+            let line = filters::toggle_chip(&ui.get_query(), chip);
+            ui.set_query(line.as_str().into());
+            ui.set_selected(0);
+            ui.invoke_focus_input();
+            ui.invoke_caret_to_end(line.len() as i32);
+            ui.invoke_query_changed(line.into());
         });
     }
     {
