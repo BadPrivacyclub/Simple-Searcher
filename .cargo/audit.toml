@@ -1,0 +1,19 @@
+# cargo audit settings. Vulnerabilities are never ignored. Only warnings about
+# unmaintained crates are listed here: they come in transitively and cannot be
+# replaced without replacing the top level dependency.
+
+[advisories]
+ignore = [
+    # bincode, listed in Cargo.lock for an optional feature of typed-index-collections
+    "RUSTSEC-2025-0141",
+    # chrono, through slint (i-slint-core)
+    "RUSTSEC-2026-0543",
+    # pin-utils, through slint (spin_on in the Skia renderer)
+    "RUSTSEC-2026-0441",
+    # ttf-parser, through winit (sctk-adwaita, Linux window decorations)
+    "RUSTSEC-2026-0192",
+    # zbus_names, zvariant, zvariant_derive: through accesskit_unix, Linux only
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0372",
+]

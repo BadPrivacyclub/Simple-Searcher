@@ -1,0 +1,72 @@
+name: Release
+
+# A pushed tag vX.Y.Z builds the exe and publishes it as a GitHub release with the
+# notes of that version from CHANGELOG.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Check that the tag matches the crate version
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'simple-search').version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match the crate version $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - run: ./.github/scripts/rust-annotate.ps1 cargo build --release --locked -p simple-search --message-format=short
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $name = "SimpleSearch-$version-windows-x64"
+          New-Item -ItemType Directory "dist/$name" | Out-Null
+          Copy-Item target/release/simple-search.exe "dist/$name/SimpleSearch.exe"
+          Copy-Item LICENSE, README.md "dist/$name/"
+          Compress-Archive "dist/$name/*" "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "dist/$name.zip.sha256" -Encoding ascii
+
+      - name: Release notes from the changelog
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $heading = '^## \[' + [regex]::Escape($version) + '\]'
+          $notes = @()
+          $inside = $false
+          foreach ($line in Get-Content CHANGELOG.md -Encoding utf8) {
+            if ($line -match '^## ') { $inside = $line -match $heading; continue }
+            if ($inside) { $notes += $line }
+          }
+          if ($notes.Count -eq 0) { throw "CHANGELOG.md has no section for $version" }
+          # The Slint royalty-free license asks for its badge where the binaries are downloaded.
+          $badge = '[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)'
+          (($notes -join "`n").Trim() + "`n`n" + $badge) | Set-Content dist/notes.md -Encoding utf8
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File -Filter 'SimpleSearch-*').FullName `
+            --title "Simple Search $version" --notes-file dist/notes.md --verify-tag
